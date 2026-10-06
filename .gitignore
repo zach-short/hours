@@ -10,3 +10,5 @@ sheet-script.gs
 invoices/
 __pycache__/
 .DS_Store
+.activity/
+hook.log

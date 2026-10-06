@@ -10,6 +10,7 @@ LOG = os.environ.get("HOURS_LOG", os.path.join(DIR, "hours.csv"))
 CONF = os.path.join(os.path.dirname(LOG), ".sheet.json")
 SYNCED = os.path.join(os.path.dirname(LOG), ".synced")
 RUN = os.path.join(os.path.dirname(LOG), ".running")
+ACT = os.path.join(os.path.dirname(LOG), ".activity")
 SET = os.path.join(os.path.dirname(LOG), "settings.json")
 DELS = os.path.join(os.path.dirname(LOG), ".deletes.json")
 FIELDS = ["date", "start", "end", "minutes", "project", "source", "note", "desc", "paid"]
@@ -84,11 +85,36 @@ def running():
             for ln in lines[1:]:
                 m = re.match(r"(\d\d:\d\d) (.*)", ln)
                 if m:
-                    ents.append((parse(a.strftime("%Y-%m-%d ") + m.group(1)), m.group(2)))
+                    tech, _, plain = m.group(2).partition(" || ")
+                    ents.append((parse(a.strftime("%Y-%m-%d ") + m.group(1)), tech.strip(), plain.strip()))
                 elif ln.strip():
-                    ents.append((a, ln.strip()))
+                    ents.append((a, ln.strip(), ""))
             out[p] = (a, ents)
     return out
+
+def activity(p):
+    try:
+        return json.load(open(os.path.join(ACT, p + ".json")))
+    except (OSError, ValueError):
+        return {}
+
+def save_activity(p, d):
+    os.makedirs(ACT, exist_ok=True)
+    json.dump(d, open(os.path.join(ACT, p + ".json"), "w"))
+
+def clear_activity(p):
+    try:
+        os.remove(os.path.join(ACT, p + ".json"))
+    except OSError:
+        pass
+
+def effective_end(p):
+    """Now, except for a timer the Claude hooks started: that one ends a short grace after the last activity."""
+    now = datetime.now()
+    a = activity(p)
+    if a.get("auto") and a.get("last"):
+        return min(now, datetime.fromisoformat(a["last"]) + timedelta(minutes=settings().get("grace_minutes", 5)))
+    return now
 
 def summarize(start, end, ents):
     """'task (HH:MM-HH:MM, Nm); ...' from stamped entries. Minutes sum to the block, so nothing is double counted."""
@@ -98,7 +124,7 @@ def summarize(start, end, ents):
     if len(ents) == 1:
         return ents[0][1]
     parts = []
-    for i, (t, txt) in enumerate(ents):
+    for i, (t, txt, _) in enumerate(ents):
         t_end = ents[i + 1][0] if i + 1 < len(ents) else end
         parts.append("%s (%s-%s, %dm)" % (txt, t.strftime("%H:%M"), t_end.strftime("%H:%M"),
                                           max(0, int((t_end - t).total_seconds() // 60))))
@@ -117,14 +143,15 @@ def record(a, b, proj, source, note, desc=""):
         print(line)
     sync(quiet=True)
 
-def finish(p, note=""):
+def finish(p, note="", at=None):
     a, ents = running()[p]
+    now = at or effective_end(p)
     os.remove(os.path.join(RUN, p))
+    clear_activity(p)
     if note:
-        ents.append((datetime.now(), note))
-    now = datetime.now()
+        ents.append((now, note, ""))
     n = summarize(a, now, ents)
-    desc = "; ".join(dict.fromkeys(t for _, t in sorted(ents, key=lambda x: x[0])))
+    desc = "; ".join(dict.fromkeys((pl or t) for _, t, pl in sorted(ents, key=lambda x: x[0])))
     if a.date() != now.date():  # timer left running overnight: log to midnight, tell the user
         end = datetime.combine(a.date(), datetime.max.time()).replace(second=0, microsecond=0)
         record(a, end, p, "tracked", summarize(a, end, ents) + " (left running past midnight, check)", desc)
@@ -133,15 +160,24 @@ def finish(p, note=""):
     record(a, now, p, "tracked", n, desc)
     print("logged %s min to %s" % (rows()[-1]["minutes"], p))
 
+def begin(p, note=""):
+    """Create the timer file. False if one already exists (two sessions racing to start the same project)."""
+    os.makedirs(RUN, exist_ok=True)
+    try:
+        fd = os.open(os.path.join(RUN, p), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write(datetime.now().strftime(FMT))
+        if note.strip():
+            f.write("\n%s %s" % (datetime.now().strftime("%H:%M"), note.strip()))
+    return True
+
 def cmd_start(proj, args):
     p = project(proj)
     if p in running():
         sys.exit("%s timer already running; use: hours stop -p %s" % (p, p))
-    os.makedirs(RUN, exist_ok=True)
-    with open(os.path.join(RUN, p), "w") as f:
-        f.write(datetime.now().strftime(FMT))
-        if " ".join(args).strip():
-            f.write("\n%s %s" % (datetime.now().strftime("%H:%M"), " ".join(args).strip()))
+    begin(p, " ".join(args))
     others = [q for q in running() if q != p]
     print("started", p, datetime.now().strftime("%H:%M"), ("(also running: %s)" % ", ".join(others)) if others else "")
     if cap_line(p):
@@ -162,6 +198,106 @@ def cmd_stop(proj, args):
     choice = pick("stop which", ["all"] + sorted(r))
     for p in (sorted(r) if choice == "all" else [choice] if choice else []):
         finish(p, " ".join(args))
+
+HOOK_LOG = os.path.join(os.path.dirname(LOG), "hook.log")
+TRIVIAL = re.compile(r"(yes|no|ok|okay|y|n|continue|go|go ahead|proceed|thanks|thank you|sure|do it|next|done)[.! ]*", re.I)
+
+def project_for_dir(path):
+    """The configured project whose name or folder list matches a folder in this path, else None."""
+    known = settings().get("projects", {})
+    for part in reversed(path.split(os.sep)):
+        for name, cfg in known.items():
+            if part == name or part in cfg.get("dirs", []):
+                return name
+    return None
+
+def cmd_auto(proj, args):
+    """Run by the Claude Code hooks. Starts a timer if none is open, closes one that went idle, and on a new
+    prompt starts a background job that stamps a short task note. Prints nothing."""
+    if os.environ.get("HOURS_AUTO_CHILD"):
+        return
+    try:
+        data = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+    except ValueError:
+        data = {}
+    p = project_for_dir(data.get("cwd") or os.getcwd())
+    if not p:
+        return
+    ev = data.get("hook_event_name", "")
+    now = datetime.now()
+    st = activity(p)
+    if p in running() and st.get("auto") and st.get("last"):
+        last = datetime.fromisoformat(st["last"])
+        if now - last > timedelta(minutes=settings().get("idle_minutes", 20)):
+            finish(p, at=min(now, last + timedelta(minutes=settings().get("grace_minutes", 5))))
+            st = {}
+    if p not in running():
+        if ev == "Stop":
+            return  # Claude finished; nothing is open, so there is nothing to extend
+        if begin(p):
+            st = {"auto": True}
+    st["last"] = now.isoformat()
+    save_activity(p, st)
+    prompt = (data.get("prompt") or "").strip()
+    if ev == "UserPromptSubmit" and prompt:
+        job = subprocess.Popen([sys.executable, os.path.join(DIR, "hours"), "auto-note", p, now.strftime("%H:%M")],
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+        job.stdin.write(prompt[:4000].encode()); job.stdin.close()
+
+def label_words(text):
+    words = re.sub(r"[^a-z0-9 ]", " ", text.lower()).split()
+    return " ".join(words[:8])
+
+def cmd_auto_note(proj, args):
+    """Background job: turn the prompt into a lowercase one-liner (for the log) and a plain sentence (for the
+    client statement), then stamp it on the open timer. A prompt that only continues the last task adds nothing."""
+    p, stamp = args[0], args[1]
+    prompt = sys.stdin.read().strip()
+    if len(prompt.split()) < 3 or TRIVIAL.fullmatch(prompt):
+        return
+    cur = running().get(p)
+    if not cur:
+        return
+    prev = sorted(cur[1], key=lambda e: e[0])[-1][1] if cur[1] else ""
+    ask_text = ("You label work for a time log. Reply with ONLY a JSON object with keys tech and plain.\n"
+                "tech: what the assistant is being asked to do, as a very short lowercase one-liner of at most 8 words, "
+                "like a simplified commit message, for example: fix weekly cap alert\n"
+                "plain: the same work in one short sentence a non-technical client can follow. Sentence case, at most "
+                "12 words, no jargon, no file or tool names.\n"
+                "Previous task: %s\n"
+                "If the request below only continues the previous task (a follow-up, a question about it, a short reply), "
+                "return {\"tech\": \"\", \"plain\": \"\"}.\n"
+                "Request:\n<<<\n%s\n>>>" % (prev or "none", prompt))
+    tech = plain = ""
+    try:
+        claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+        out = subprocess.run([claude, "-p", "--model", "haiku", "--no-session-persistence", "--setting-sources", "project", ask_text],
+                             cwd=DIR, capture_output=True, text=True, timeout=60,
+                             env=dict(os.environ, HOURS_AUTO_CHILD="1")).stdout
+        j = json.loads(out[out.index("{"): out.rindex("}") + 1])
+        tech, plain = str(j.get("tech", "")), str(j.get("plain", ""))
+    except Exception:
+        tech, plain = label_words(prompt), ""  # offline or no answer: a rough label beats none
+    clean = lambda t, n: re.sub(r"\s+", " ", t.replace("||", " ")).strip()[:n]
+    tech, plain = clean(tech, 80).lower(), clean(plain, 120)
+    if not tech or tech == prev:
+        return
+    cur = running().get(p)
+    if not cur:
+        return
+    when = parse(cur[0].strftime("%Y-%m-%d ") + stamp)
+    if when < cur[0]:
+        when = cur[0]
+    with open(os.path.join(RUN, p), "a") as f:
+        f.write("\n%s %s%s" % (when.strftime("%H:%M"), tech, (" || " + plain) if plain else ""))
+
+def cmd_idle(proj, args):
+    """hours idle [minutes] : how long without Claude activity before an auto timer is closed (default 20)."""
+    st = settings()
+    if args:
+        st["idle_minutes"] = int(args[0]); save_settings(st)
+    print("auto timers close after %d idle minutes (grace %d)" % (st.get("idle_minutes", 20), st.get("grace_minutes", 5)))
 
 def cmd_note(proj, args):
     """hours note [-p proj] [HH:MM] text : stamp a new task on the open timer (hours are not split or doubled)."""
@@ -307,7 +443,7 @@ def post(url, token, rows_, deletes=None, rate=None):
     if rate is not None:
         payload["rate"] = rate
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "text/plain"})
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=90) as r:
         res = json.loads(r.read().decode())
     if not res.get("ok"):
         raise RuntimeError(res.get("error", "sheet rejected the rows"))
@@ -395,7 +531,7 @@ def week_minutes(p, d):
             if r["project"] == p and week_of(datetime.strptime(r["date"], "%Y-%m-%d").date()) == w)
     t = running().get(p)
     if t and week_of(t[0].date()) == w:
-        m += int((datetime.now() - t[0]).total_seconds() // 60)
+        m += int((effective_end(p) - t[0]).total_seconds() // 60)
     return m
 
 def cap_line(p, d=None):
@@ -739,8 +875,9 @@ def cmd_status(proj, args):
         print("nothing running")
     for p in sorted(r):
         cur = sorted(r[p][1], key=lambda e: e[0])[-1][1] if r[p][1] else ""
-        print("running %-7s since %s (%d min) %s" % (p, r[p][0].strftime("%H:%M"),
-              (datetime.now() - r[p][0]).total_seconds() // 60, ("| now: " + cur) if cur else ""))
+        tag = " [auto]" if activity(p).get("auto") else ""
+        print("running %-7s since %s (%d min)%s %s" % (p, r[p][0].strftime("%H:%M"),
+              (effective_end(p) - r[p][0]).total_seconds() // 60, tag, ("| now: " + cur) if cur else ""))
     for p in projects():
         if cap_line(p):
             print(cap_line(p))
@@ -824,7 +961,7 @@ def menu():
     r = running()
     idle = [p for p in projects() if p not in r]
     opts = ["Start %s" % p for p in idle]
-    opts += ["Stop %s  (%d min)" % (p, (datetime.now() - r[p][0]).total_seconds() // 60) for p in sorted(r)]
+    opts += ["Stop %s  (%d min)" % (p, (effective_end(p) - r[p][0]).total_seconds() // 60) for p in sorted(r)]
     if len(r) > 1:
         opts.append("Stop all")
     opts += ["New task on %s" % p for p in sorted(r)]
@@ -878,7 +1015,7 @@ def menu():
     else:
         cmd_status(None, [])
 
-CMDS = {"init": cmd_init, "project": cmd_project, "log": cmd_log, "edit": cmd_edit, "rm": cmd_rm, "rate": cmd_rate, "cap": cmd_cap, "setup": cmd_setup, "invoice": cmd_invoice,
+CMDS = {"auto": cmd_auto, "auto-note": cmd_auto_note, "idle": cmd_idle, "init": cmd_init, "project": cmd_project, "log": cmd_log, "edit": cmd_edit, "rm": cmd_rm, "rate": cmd_rate, "cap": cmd_cap, "setup": cmd_setup, "invoice": cmd_invoice,
         "start": cmd_start, "stop": cmd_stop, "note": cmd_note, "paid": cmd_paid, "unpaid": cmd_unpaid, "owed": cmd_owed, "sheet": cmd_sheet, "sync": cmd_sync, "add": cmd_add, "status": cmd_status, "report": cmd_report}
 if __name__ == "__main__":
     argv = sys.argv[1:]
@@ -889,6 +1026,13 @@ if __name__ == "__main__":
             if i + 1 >= len(argv):
                 sys.exit(flag + " needs a value")
             proj = argv[i + 1]; del argv[i:i + 2]
+    if argv[:1] in (["auto"], ["auto-note"]):
+        sys.stdout = open(os.devnull, "w")
+        try:
+            CMDS[argv[0]](proj, argv[1:])
+        except BaseException as e:
+            open(HOOK_LOG, "a").write("%s %s %r\n" % (datetime.now().isoformat(timespec="seconds"), argv[0], e))
+        sys.exit(0)
     if argv[:2] == ["stop", "all"]:
         for p in sorted(running()):
             finish(p)
@@ -898,5 +1042,5 @@ if __name__ == "__main__":
             sys.exit("welcome. run: hours init")
         menu(); sys.exit(0)
     if not argv or argv[0] not in CMDS:
-        sys.exit("usage: hours [init|project|start|stop|stop all|note|add|log|edit|rm|status|report|paid|unpaid|owed|invoice|rate|cap|setup|sync|sheet] [-p PROJECT] ...")
+        sys.exit("usage: hours [init|project|start|stop|stop all|note|add|log|edit|rm|status|report|paid|unpaid|owed|invoice|rate|cap|idle|setup|sync|sheet] [-p PROJECT] ...")
     CMDS[argv[0]](proj, argv[1:])
