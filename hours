@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""Hours tracker. Log lives next to this script (hours.csv); override with HOURS_LOG.
+One timer per project can run at once (state in .running/<project>).
+Project comes from -p/--project, else from the current directory (see `hours project`). First run: `hours init`."""
+import csv, json, os, re, secrets, shutil, subprocess, sys, urllib.request
+from datetime import datetime, timedelta
+
+DIR = os.path.dirname(os.path.realpath(__file__))
+LOG = os.environ.get("HOURS_LOG", os.path.join(DIR, "hours.csv"))
+CONF = os.path.join(os.path.dirname(LOG), ".sheet.json")
+SYNCED = os.path.join(os.path.dirname(LOG), ".synced")
+RUN = os.path.join(os.path.dirname(LOG), ".running")
+SET = os.path.join(os.path.dirname(LOG), "settings.json")
+DELS = os.path.join(os.path.dirname(LOG), ".deletes.json")
+FIELDS = ["date", "start", "end", "minutes", "project", "source", "note", "desc", "paid"]
+FMT = "%Y-%m-%d %H:%M"
+
+def ensure_schema():
+    """Older logs lack newer columns (paid, desc); add them in place."""
+    if not os.path.exists(LOG):
+        return
+    with open(LOG, newline="") as f:
+        rs = list(csv.DictReader(f))
+    with open(LOG, newline="") as f:
+        if f.readline().strip().split(",") == FIELDS:
+            return
+    write_all(rs)
+
+def write_all(rs):
+    with open(LOG, "w", newline="") as f:
+        w = csv.DictWriter(f, FIELDS)
+        w.writeheader()
+        for r in rs:
+            w.writerow({k: r.get(k) or "" for k in FIELDS})
+
+def rows():
+    ensure_schema()
+    if not os.path.exists(LOG):
+        return []
+    with open(LOG, newline="") as f:
+        return [{k: (v or "") for k, v in r.items()} for r in csv.DictReader(f)]
+
+def append(r):
+    ensure_schema()
+    new = not os.path.exists(LOG)
+    with open(LOG, "a", newline="") as f:
+        w = csv.DictWriter(f, FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow(r)
+
+def parse(s):
+    if len(s) <= 5:
+        s = datetime.now().strftime("%Y-%m-%d ") + s
+    return datetime.strptime(s, FMT)
+
+def projects():
+    """Configured project names (settings.json 'projects'), in the order they were added."""
+    return list(settings().get("projects", {}))
+
+def project(flag):
+    known = settings().get("projects", {})
+    if not known:
+        sys.exit("no projects yet; run: hours init")
+    if flag:
+        if flag not in known:
+            sys.exit("unknown project %r; yours: %s (add one: hours project add NAME)" % (flag, ", ".join(known)))
+        return flag
+    for part in reversed(os.getcwd().split(os.sep)):
+        for name, cfg in known.items():
+            if part == name or part in cfg.get("dirs", []):
+                return name
+    sys.exit("no project: pass -p %s (cwd is not a known project folder; see: hours project)" % "|".join(known))
+
+def running():
+    """{project: (start datetime, [(datetime, text), ...])} for every open timer.
+    Timer file: line 1 is the start; each later line is 'HH:MM text' (a task, stamped when it began)."""
+    out = {}
+    if os.path.isdir(RUN):
+        for p in os.listdir(RUN):
+            lines = open(os.path.join(RUN, p)).read().split("\n")
+            a = parse(lines[0])
+            ents = []
+            for ln in lines[1:]:
+                m = re.match(r"(\d\d:\d\d) (.*)", ln)
+                if m:
+                    ents.append((parse(a.strftime("%Y-%m-%d ") + m.group(1)), m.group(2)))
+                elif ln.strip():
+                    ents.append((a, ln.strip()))
+            out[p] = (a, ents)
+    return out
+
+def summarize(start, end, ents):
+    """'task (HH:MM-HH:MM, Nm); ...' from stamped entries. Minutes sum to the block, so nothing is double counted."""
+    ents = sorted(ents, key=lambda e: e[0])
+    if not ents:
+        return ""
+    if len(ents) == 1:
+        return ents[0][1]
+    parts = []
+    for i, (t, txt) in enumerate(ents):
+        t_end = ents[i + 1][0] if i + 1 < len(ents) else end
+        parts.append("%s (%s-%s, %dm)" % (txt, t.strftime("%H:%M"), t_end.strftime("%H:%M"),
+                                          max(0, int((t_end - t).total_seconds() // 60))))
+    return "; ".join(parts)
+
+def record(a, b, proj, source, note, desc=""):
+    if b <= a:
+        sys.exit("end must be after start")
+    if a.date() != b.date():  # keep one row per day so reports and merging stay simple
+        sys.exit("block crosses midnight; add it as two blocks")
+    append({"date": a.strftime("%Y-%m-%d"), "start": a.strftime("%H:%M"),
+            "end": b.strftime("%H:%M"), "minutes": int((b - a).total_seconds() // 60),
+            "project": proj, "source": source, "note": note, "desc": desc, "paid": ""})
+    line = cap_line(proj, a.date())
+    if line:
+        print(line)
+    sync(quiet=True)
+
+def finish(p, note=""):
+    a, ents = running()[p]
+    os.remove(os.path.join(RUN, p))
+    if note:
+        ents.append((datetime.now(), note))
+    now = datetime.now()
+    n = summarize(a, now, ents)
+    desc = "; ".join(dict.fromkeys(t for _, t in sorted(ents, key=lambda x: x[0])))
+    if a.date() != now.date():  # timer left running overnight: log to midnight, tell the user
+        end = datetime.combine(a.date(), datetime.max.time()).replace(second=0, microsecond=0)
+        record(a, end, p, "tracked", summarize(a, end, ents) + " (left running past midnight, check)", desc)
+        print("WARNING: %s timer started %s; logged to 23:59 only. Fix with: hours add" % (p, a.strftime(FMT)))
+        return
+    record(a, now, p, "tracked", n, desc)
+    print("logged %s min to %s" % (rows()[-1]["minutes"], p))
+
+def cmd_start(proj, args):
+    p = project(proj)
+    if p in running():
+        sys.exit("%s timer already running; use: hours stop -p %s" % (p, p))
+    os.makedirs(RUN, exist_ok=True)
+    with open(os.path.join(RUN, p), "w") as f:
+        f.write(datetime.now().strftime(FMT))
+        if " ".join(args).strip():
+            f.write("\n%s %s" % (datetime.now().strftime("%H:%M"), " ".join(args).strip()))
+    others = [q for q in running() if q != p]
+    print("started", p, datetime.now().strftime("%H:%M"), ("(also running: %s)" % ", ".join(others)) if others else "")
+    if cap_line(p):
+        print(cap_line(p))
+
+def cmd_stop(proj, args):
+    r = running()
+    if not r:
+        sys.exit("nothing running")
+    if proj:
+        if proj not in r:
+            sys.exit("%s is not running" % proj)
+        return finish(proj, " ".join(args))
+    if len(r) == 1:
+        return finish(next(iter(r)), " ".join(args))
+    if not sys.stdin.isatty():
+        sys.exit("several timers running (%s); pass -p or use: hours stop all" % ", ".join(r))
+    choice = pick("stop which", ["all"] + sorted(r))
+    for p in (sorted(r) if choice == "all" else [choice] if choice else []):
+        finish(p, " ".join(args))
+
+def cmd_note(proj, args):
+    """hours note [-p proj] [HH:MM] text : stamp a new task on the open timer (hours are not split or doubled)."""
+    r = running()
+    if not r:
+        sys.exit("nothing running; use: hours start")
+    p = proj or (next(iter(r)) if len(r) == 1 else None)
+    if not p:
+        try:
+            p = project(None)
+        except SystemExit:
+            sys.exit("several timers running (%s); pass -p" % ", ".join(sorted(r)))
+    if p not in r:
+        sys.exit("%s is not running" % p)
+    when = datetime.now()
+    if args and re.fullmatch(r"\d\d:\d\d", args[0]):
+        when = parse(args[0]); args = args[1:]
+    text = " ".join(args).strip()
+    if not text:
+        sys.exit("usage: hours note [-p proj] [HH:MM] text")
+    if when < r[p][0]:
+        sys.exit("that time is before the timer started (%s)" % r[p][0].strftime("%H:%M"))
+    with open(os.path.join(RUN, p), "a") as f:
+        f.write("\n%s %s" % (when.strftime("%H:%M"), text))
+    print("noted on %s at %s" % (p, when.strftime("%H:%M")))
+
+
+APPS_SCRIPT = """// Paste into the Sheet: Extensions > Apps Script. Deploy > New deployment > Web app,
+// Execute as: Me, Who has access: Anyone. Copy the web app URL and run: hours sheet -p <project> <url>
+// After editing: Deploy > Manage deployments > pencil > Version: New version > Deploy.
+const TOKEN = '%s';
+const HEADER = ['date','start','end','minutes','project','source','note','key','paid','description'];
+function keyOf(r) { return [r.date, r.start, r.end, r.project, r.minutes].join('|') + '|' + r.source + '|' + r.note; }
+function doPost(e) {
+  const body = JSON.parse(e.postData.contents);
+  if (body.token !== TOKEN) return out({ok: false, error: 'bad token'});
+  const ss = SpreadsheetApp.getActive();
+  const sh = ss.getSheets()[0];
+  sh.getRange(1, 1, 1, HEADER.length).setValues([HEADER]);
+  sh.getRange(1, 9, sh.getMaxRows(), 2).setNumberFormat('@');
+  sh.hideColumns(8);
+  let deleted = 0;
+  const gone = (body.deletes || []).map(keyOf);
+  if (gone.length && sh.getLastRow() > 1) {
+    const ks = sh.getRange(2, 8, sh.getLastRow() - 1, 1).getValues().flat();
+    const hit = [];
+    ks.forEach((k, i) => { if (gone.indexOf(k) >= 0) hit.push(i + 2); });
+    hit.sort((a, b) => b - a).forEach(r => { sh.deleteRow(r); deleted++; });
+  }
+  const last = sh.getLastRow();
+  const keys = last > 1 ? sh.getRange(2, 8, last - 1, 1).getValues().flat() : [];
+  const where = new Map();
+  keys.forEach((k, i) => where.set(k, i + 2));
+  let added = 0, updated = 0;
+  body.rows.forEach(r => {
+    const key = keyOf(r);
+    const paid = r.paid || '';
+    const desc = r.desc || '';
+    if (where.has(key)) {
+      const at = where.get(key);
+      const pc = sh.getRange(at, 9), dc = sh.getRange(at, 10);
+      let changed = false;
+      if (String(pc.getValue()) !== paid) { pc.setValue(paid); changed = true; }
+      if (String(dc.getValue()) !== desc) { dc.setValue(desc); changed = true; }
+      if (changed) updated++;
+    } else {
+      sh.appendRow([r.date, r.start, r.end, Number(r.minutes), r.project, r.source, r.note, key, paid, desc]);
+      where.set(key, sh.getLastRow()); added++;
+    }
+  });
+  summary(ss, sh, body.rate);
+  return out({ok: true, added: added, updated: updated, deleted: deleted});
+}
+function summary(ss, sh, rate) {
+  const s = ss.getSheetByName('Summary') || ss.insertSheet('Summary');
+  const n = "'" + sh.getName().replace(/'/g, "''") + "'!";
+  s.getRange('A1:B5').setFormulas([
+    ['Total hours', '=SUM(' + n + 'D2:D)/60'],
+    ['  timer and manual entries', '=SUMIF(' + n + 'F2:F,"<>estimate",' + n + 'D2:D)/60'],
+    ['  backfilled estimates', '=SUMIF(' + n + 'F2:F,"estimate",' + n + 'D2:D)/60'],
+    ['Paid hours', '=SUMIF(' + n + 'I2:I,"<>",' + n + 'D2:D)/60'],
+    ['Unpaid hours', '=B1-B4']
+  ]);
+  s.getRange('A6:A8').setValues([['Rate ($/hour)'], ['Amount owed'], ['Amount paid']]);
+  if (typeof rate === 'number') s.getRange('B6').setValue(rate);
+  s.getRange('B7:B8').setFormulas([['=B5*B6'], ['=B4*B6']]);
+  s.getRange('B1:B5').setNumberFormat('0.0');
+  s.getRange('B6:B8').setNumberFormat('$#,##0.00');
+  s.getRange('A1:A8').setFontWeight('bold');
+  s.setColumnWidth(1, 220);
+}
+function out(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+"""
+
+def conf():
+    return json.load(open(CONF)) if os.path.exists(CONF) else {}
+
+def save_conf(c):
+    fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f)
+
+def urls(c):
+    """{project: url}. A legacy single 'url' covers every project without its own."""
+    u = {p: c["url"] for p in projects()} if c.get("url") else {}
+    u.update(c.get("urls", {}))
+    return u
+
+def cmd_sheet(proj, args):
+    """hours sheet                      : write sheet-script.gs (with your token) to paste into each Sheet
+       hours sheet -p NAME <url>         : save that project's deployed web app URL
+       hours sheet -p NAME off           : stop syncing that project
+       hours sheet                      : (with no -p and no url) also lists what is configured"""
+    c = conf()
+    if args and args[0] == "off":
+        if not proj:
+            sys.exit("usage: hours sheet -p <project> off")
+        c.get("urls", {}).pop(proj, None)
+        if c.get("url"):  # legacy catch-all would still apply; pin the project off explicitly
+            c.setdefault("off", []).append(proj)
+        save_conf(c); return print("sync off for", proj)
+    if args:
+        if not proj:
+            sys.exit("usage: hours sheet -p <project> <url>")
+        if not args[0].startswith("https://script.google.com/"):
+            sys.exit("expected a https://script.google.com/... web app URL")
+        c.setdefault("urls", {})[proj] = args[0]
+        c["off"] = [p for p in c.get("off", []) if p != proj]
+        save_conf(c)
+        return print("saved %s. run: hours sync all -p %s   (pushes its history; duplicates are skipped)" % (proj, proj))
+    c.setdefault("token", secrets.token_urlsafe(24)); save_conf(c)
+    p = os.path.join(os.path.dirname(LOG), "sheet-script.gs")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(APPS_SCRIPT % c["token"])
+    print("wrote", p, "(paste the same script into each project's Sheet)")
+    u = {k: v for k, v in urls(c).items() if k not in c.get("off", [])}
+    for pr in projects():
+        print("  %-7s %s" % (pr, "connected" if pr in u else "no sheet yet: hours sheet -p %s <url>" % pr))
+
+def post(url, token, rows_, deletes=None, rate=None):
+    payload = {"token": token, "rows": rows_, "deletes": deletes or []}
+    if rate is not None:
+        payload["rate"] = rate
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "text/plain"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        res = json.loads(r.read().decode())
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error", "sheet rejected the rows"))
+    return res
+
+def synced():
+    try:
+        d = json.load(open(SYNCED))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def dels():
+    try:
+        return json.load(open(DELS))
+    except (OSError, ValueError):
+        return []
+
+def queue_delete(row):
+    """Remember a removed or changed row so the Sheet drops it on the next successful sync."""
+    if row["project"] not in urls(conf()):
+        return
+    q = dels(); q.append({"project": row["project"], "row": row})
+    open(DELS, "w").write(json.dumps(q))
+
+def sync(quiet=False, everything=False, only=None):
+    """Push each project's new rows (and queued deletions) to that project's Sheet. One failing Sheet never
+    blocks another."""
+    c = conf()
+    u = {k: v for k, v in urls(c).items() if k not in c.get("off", [])}
+    if not u:
+        return
+    rs = rows()
+    state = synced()
+    for p in sorted(u):
+        if only and p != only:
+            continue
+        mine = [r for r in rs if r["project"] == p]
+        todo = mine if everything else mine[int(state.get(p, 0)):]
+        pend = [q for q in dels() if q["project"] == p]
+        if not todo and not pend:
+            continue
+        try:
+            res = post(u[p], c["token"], todo, [q["row"] for q in pend], settings().get("rates", {}).get(p))
+        except Exception as e:
+            print("%s sheet sync failed (%s); rows are safe in hours.csv, run: hours sync" % (p, e), file=sys.stderr)
+            continue
+        if pend and "deleted" in res:  # an old script ignores deletes; keep them queued until it is updated
+            open(DELS, "w").write(json.dumps([q for q in dels() if q["project"] != p]))
+        elif pend:
+            print("%s sheet runs the old script: removals wait until you redeploy sheet-script.gs" % p, file=sys.stderr)
+        state[p] = len(mine)
+        open(SYNCED, "w").write(json.dumps(state))
+        if not quiet:
+            print("%s: synced %d rows (%d new, %d removed in the sheet)" % (p, len(todo), res.get("added", 0), res.get("deleted", 0)))
+
+def cmd_sync(proj, args):
+    c = conf()
+    if not urls(c):
+        sys.exit("no sheet configured; run: hours sheet -p <project> <url>")
+    sync(everything=bool(args and args[0] == "all"), only=proj)
+
+def settings():
+    try:
+        return json.load(open(SET))
+    except (OSError, ValueError):
+        return {}
+
+def save_settings(d):
+    fd = os.open(SET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f, indent=1)
+
+def money(x):
+    return "${:,.2f}".format(x)
+
+def week_of(d):
+    """Monday of the week containing date d."""
+    return d - timedelta(days=d.weekday())
+
+def week_minutes(p, d):
+    """Minutes logged for project p in the Monday-to-Sunday week of d, plus any timer running now in that week."""
+    w = week_of(d)
+    m = sum(int(r["minutes"]) for r in rows()
+            if r["project"] == p and week_of(datetime.strptime(r["date"], "%Y-%m-%d").date()) == w)
+    t = running().get(p)
+    if t and week_of(t[0].date()) == w:
+        m += int((datetime.now() - t[0]).total_seconds() // 60)
+    return m
+
+def cap_line(p, d=None):
+    """One line on this week's hours against the weekly cap, or '' when no cap is set."""
+    cap = settings().get("caps", {}).get(p)
+    if cap is None:
+        return ""
+    d = d or datetime.now().date()
+    h = week_minutes(p, d) / 60
+    when = "week of %s" % week_of(d).strftime("%b %-d")
+    if h > cap:
+        return "OVER CAP: %s %s: %.1fh of %gh (%.1fh over)" % (p, when, h, cap, h - cap)
+    if h >= 0.8 * cap:
+        return "NEAR CAP: %s %s: %.1fh of %gh (%.1fh left)" % (p, when, h, cap, cap - h)
+    return "%s %s: %.1fh of %gh" % (p, when, h, cap)
+
+def cmd_cap(proj, args):
+    """hours cap            : show weekly caps.   hours cap -p NAME 29 : set a weekly hour limit (Mon-Sun week)."""
+    st = settings()
+    if not args:
+        for p in projects():
+            c = st.get("caps", {}).get(p)
+            print("%-8s %s" % (p, ("%g hours a week" % c) if c is not None else "no cap"))
+        return
+    p = project(proj)
+    if args[0] == "off":
+        st.get("caps", {}).pop(p, None); save_settings(st); return print("cap removed for", p)
+    try:
+        v = float(args[0])
+    except ValueError:
+        sys.exit("cap must be a number of hours, e.g. hours cap -p %s 29" % p)
+    st.setdefault("caps", {})[p] = v
+    save_settings(st)
+    print("%s cap set to %g hours a week (weeks run Monday to Sunday)" % (p, v))
+    print(cap_line(p))
+
+def cmd_rate(proj, args):
+    """hours rate            : show rates.   hours rate -p NAME 45 : set dollars per hour."""
+    st = settings()
+    if not args:
+        for p in projects():
+            r = st.get("rates", {}).get(p)
+            print("%-8s %s" % (p, (money(r) + " / hour") if r is not None else "not set"))
+        return
+    p = project(proj)
+    try:
+        v = float(args[0].lstrip("$"))
+    except ValueError:
+        sys.exit("rate must be a number, e.g. hours rate -p %s 45" % p)
+    st.setdefault("rates", {})[p] = v
+    save_settings(st)
+    print("%s rate set to %s / hour" % (p, money(v)))
+    sync(everything=True, only=p, quiet=True)
+
+BILL_FIELDS = [("title", "Project name on the statement"), ("from_name", "Your name"),
+               ("from_lines", "Your contact details (separate lines with |)"), ("to_name", "Billed to"),
+               ("to_lines", "Their address or contact (separate lines with |)"),
+               ("terms", "Payment terms or a closing note (optional)")]
+
+def cmd_project(proj, args):
+    """hours project                         : list projects
+       hours project add NAME [DIR ...]      : add a project; a timer started inside a folder named NAME or DIR picks it
+       hours project rm NAME                 : forget a project (its logged rows stay in hours.csv)"""
+    st = settings(); ps = st.setdefault("projects", {})
+    if not args:
+        if not ps:
+            return print("no projects yet; run: hours init")
+        for n, cfg in ps.items():
+            print("%-12s folders: %s" % (n, ", ".join(sorted({n, *cfg.get("dirs", [])}))))
+        return
+    if args[0] == "add" and len(args) >= 2:
+        name = args[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            sys.exit("project names use letters, digits, - and _ only")
+        ps.setdefault(name, {})["dirs"] = sorted(set(ps.get(name, {}).get("dirs", [])) | set(args[2:]))
+        save_settings(st)
+        return print("added %s. next: hours rate -p %s 45   and   hours setup -p %s" % (name, name, name))
+    if args[0] == "rm" and len(args) == 2:
+        if ps.pop(args[1], None) is None:
+            sys.exit("no such project: " + args[1])
+        save_settings(st)
+        return print("removed", args[1])
+    sys.exit("usage: hours project [add NAME [DIR ...] | rm NAME]")
+
+def cmd_init(proj, args):
+    """hours init : first-run setup. Names your first project, and prints how to put `hours` on your PATH."""
+    if projects():
+        print("already set up. projects:", ", ".join(projects()))
+    else:
+        name = ask("first project name (e.g. acme)")
+        if not name:
+            sys.exit("cancelled")
+        cmd_project(None, ["add", name] + ask("folder names that mean this project (space separated, optional)").split())
+        r = ask("hourly rate in dollars (optional)")
+        if r:
+            cmd_rate(name, [r])
+    print("data lives in:", os.path.dirname(LOG), "(override with HOURS_LOG=/path/to/hours.csv)")
+    if not shutil.which("hours"):
+        print("to run `hours` anywhere: ln -s %s /usr/local/bin/hours   (or add this folder to PATH)" % os.path.join(DIR, "hours"))
+    print("then try: hours start -p NAME   /   hours stop   /   hours report")
+
+def cmd_setup(proj, args):
+    """hours setup -p NAME : set the details printed on that project's statement. Enter keeps a value, - clears it."""
+    p = project(proj)
+    st = settings(); b = st.setdefault("bill", {}).setdefault(p, {})
+    for key, label in BILL_FIELDS:
+        v = ask("%s [%s]" % (label, b.get(key, "")))
+        if v == "-":
+            b.pop(key, None)
+        elif v:
+            b[key] = v
+    save_settings(st)
+    print("saved. preview with: hours invoice -p %s" % p)
+
+def pdate(t):
+    """YYYY-MM-DD, or M/D for this year."""
+    try:
+        if "/" in t:
+            m, d = t.split("/")
+            return datetime(datetime.now().year, int(m), int(d)).date()
+        return datetime.strptime(t, "%Y-%m-%d").date()
+    except ValueError:
+        sys.exit("bad date %r (use YYYY-MM-DD or M/D)" % t)
+
+def pick_many(prompt, options, header):
+    """Space toggles, Enter confirms, Esc cancels. fzf if present, else a comma-separated numbered prompt."""
+    if shutil.which("fzf"):
+        r = subprocess.run(["fzf", "--multi", "--no-input", "--reverse", "--height", "~60%", "--no-info",
+                            "--prompt", prompt + " > ", "--header", header,
+                            "--bind", "space:toggle+down,ctrl-a:select-all,ctrl-d:deselect-all,esc:abort"],
+                           input="\n".join(options), text=True, stdout=subprocess.PIPE)
+        return [l for l in r.stdout.split("\n") if l.strip()]
+    for i, o in enumerate(options, 1):
+        print("%2d) %s" % (i, o))
+    c = ask("numbers, comma separated (blank to cancel)")
+    return [options[int(x) - 1] for x in c.replace(" ", "").split(",") if x.isdigit() and 0 < int(x) <= len(options)]
+
+def mark(proj, args, paid_on):
+    """Set or clear 'paid'. args: DATE... | through DATE | all. With no args in a terminal: pick days from a list."""
+    rs = rows()
+    state = lambda r: bool(r["paid"]) != paid_on  # row is a candidate when its paid state differs from the target
+    pairs = None  # set of (project, date) chosen interactively
+    if not args:
+        if not sys.stdin.isatty():
+            sys.exit("usage: hours %s DATE... | through DATE | all   [-p project]" % ("paid" if paid_on else "unpaid"))
+        per = {}
+        for r in rs:
+            if state(r) and (not proj or r["project"] == proj):
+                t = per.setdefault((r["project"], r["date"]), [0, 0])
+                t[0] += int(r["minutes"]); t[1] += r["source"] == "estimate"
+        if not per:
+            return print("nothing %s" % ("owed" if paid_on else "marked paid"))
+        opts = ["%-8s %s  %5.1fh%s" % (p, d, m / 60, "  (includes estimate)" if e else "") for (p, d), (m, e) in sorted(per.items())]
+        got = pick_many("mark paid" if paid_on else "mark unpaid", opts,
+                        "space: toggle   ctrl-a: all   enter: " + ("mark paid" if paid_on else "mark unpaid") + "   esc: cancel")
+        if not got:
+            return print("cancelled")
+        pairs = {tuple(g.split()[:2]) for g in got}
+        want, p = (lambda d: True), None
+    else:
+        p = project(proj)
+        if args[0] == "all":
+            want = lambda d: True
+        elif args[0] == "through":
+            if len(args) < 2:
+                sys.exit("through needs a date")
+            cut = pdate(args[1]); want = lambda d: d <= cut
+        else:
+            days = {pdate(a) for a in args}; want = lambda d: d in days
+    n = mins = 0
+    touched = set()
+    for r in rs:
+        if not state(r):
+            continue
+        if pairs is not None:
+            if (r["project"], r["date"]) not in pairs:
+                continue
+        elif r["project"] != p or not want(datetime.strptime(r["date"], "%Y-%m-%d").date()):
+            continue
+        r["paid"] = datetime.now().strftime("%Y-%m-%d") if paid_on else ""
+        n += 1; mins += int(r["minutes"]); touched.add(r["project"])
+    if not n:
+        return print("nothing to change")
+    write_all(rs)
+    print("marked %d rows (%.1fh) %s: %s" % (n, mins / 60, "paid" if paid_on else "unpaid", ", ".join(sorted(touched))))
+    for t in sorted(touched):
+        sync(everything=True, only=t)
+
+def cmd_paid(proj, args):
+    mark(proj, args, True)
+
+def cmd_unpaid(proj, args):
+    mark(proj, args, False)
+
+def cmd_owed(proj, args):
+    """Unpaid hours by day."""
+    rs = [r for r in rows() if not r["paid"] and (not proj or r["project"] == proj)]
+    per = {}
+    for r in rs:
+        per[(r["project"], r["date"])] = per.get((r["project"], r["date"]), 0) + int(r["minutes"])
+    if not per:
+        return print("nothing owed")
+    tot = {}
+    for (p, d) in sorted(per):
+        tot[p] = tot.get(p, 0) + per[(p, d)]
+        print("%-8s %-12s %5.1fh" % (p, d, per[(p, d)] / 60))
+    print()
+    for p, m in sorted(tot.items()):
+        rate = settings().get("rates", {}).get(p)
+        print("%-8s OWED %.1fh%s" % (p, m / 60, ("  " + money(m / 60 * rate)) if rate is not None else ""))
+
+def label(i, r):
+    span = "%s-%s" % (r["start"], r["end"]) if r["start"] else "           "
+    return "%3d  %s  %-7s %-11s %5.2fh  %-4s  %s" % (i, r["date"], r["project"], span, int(r["minutes"]) / 60,
+                                                   "paid" if r["paid"] else "", (r["desc"] or r["note"])[:48])
+
+def cmd_log(proj, args):
+    """hours log [all] : recent entries with the row numbers edit and rm use."""
+    items = [(i, r) for i, r in enumerate(rows(), 1) if not proj or r["project"] == proj]
+    if not (args and args[0] == "all"):
+        items = items[-25:]
+    for i, r in items:
+        print(label(i, r))
+
+def choose(proj, args, verb):
+    rs = rows()
+    if args and args[0].isdigit():
+        i = int(args[0])
+        if not 1 <= i <= len(rs):
+            sys.exit("no entry %d (see: hours log)" % i)
+        return rs, i
+    if not sys.stdin.isatty():
+        sys.exit("usage: hours %s N   (N from: hours log)" % verb)
+    items = [(i, r) for i, r in enumerate(rs, 1) if not proj or r["project"] == proj]
+    got = pick(verb + " which", [label(i, r) for i, r in reversed(items)])
+    if not got:
+        sys.exit("cancelled")
+    return rs, int(got.split()[0])
+
+def backup():
+    if os.path.exists(LOG):
+        shutil.copy(LOG, LOG + ".bak")
+
+def cmd_rm(proj, args):
+    rs, i = choose(proj, args, "delete")
+    r = rs[i - 1]
+    print(label(i, r))
+    if r["paid"]:
+        print("note: this entry is already marked paid")
+    if ask("type y to delete").lower() != "y":
+        return print("kept")
+    backup(); queue_delete(r)
+    del rs[i - 1]; write_all(rs)
+    print("deleted (previous log saved as hours.csv.bak)")
+    sync(everything=True, only=r["project"], quiet=True)
+
+def cmd_edit(proj, args):
+    """hours edit [N] : change an entry. Enter keeps a value, - clears it. desc is what the client sees."""
+    rs, i = choose(proj, args, "edit")
+    old = dict(rs[i - 1]); r = dict(old)
+    print(label(i, r))
+    for name in ("date", "start", "end", "minutes", "desc", "note", "project"):
+        if name == "minutes" and r["start"] and r["end"]:
+            continue
+        v = ask("%s [%s]" % (name, r[name]))
+        if v == "-":
+            r[name] = ""
+        elif v:
+            r[name] = v
+    try:
+        datetime.strptime(r["date"], "%Y-%m-%d")
+        if bool(r["start"]) != bool(r["end"]):
+            sys.exit("set both start and end, or clear both")
+        if r["start"]:
+            a = parse(r["date"] + " " + r["start"]); b = parse(r["date"] + " " + r["end"])
+            if b <= a:
+                sys.exit("end must be after start")
+            r["minutes"] = str(int((b - a).total_seconds() // 60))
+        int(r["minutes"])
+    except ValueError:
+        sys.exit("bad value (dates YYYY-MM-DD, times HH:MM, minutes a whole number)")
+    if r["project"] not in projects():
+        sys.exit("project must be one of: " + ", ".join(projects()))
+    if r == old:
+        return print("no changes")
+    if old["paid"] and ask("this entry is marked paid; save anyway? type y").lower() != "y":
+        return print("kept as it was")
+    if any(r[k] != old[k] for k in ("date", "start", "end", "minutes", "project", "source", "note")):
+        queue_delete(old)
+    backup(); rs[i - 1] = r; write_all(rs)
+    print("saved (previous log saved as hours.csv.bak)")
+    for p in {old["project"], r["project"]}:
+        sync(everything=True, only=p, quiet=True)
+
+def cmd_invoice(proj, args):
+    """hours invoice [-p proj] [--through DATE] [--all] [--no-open] : write a PDF statement of unpaid hours."""
+    p = project(proj)
+    through, include_paid, opn = None, False, True
+    it = iter(args)
+    for a in it:
+        if a == "--through":
+            through = pdate(next(it, ""))
+        elif a == "--all":
+            include_paid = True
+        elif a == "--no-open":
+            opn = False
+        else:
+            sys.exit("unknown option %s" % a)
+    rs = [r for r in rows() if r["project"] == p and (include_paid or not r["paid"])
+          and (not through or datetime.strptime(r["date"], "%Y-%m-%d").date() <= through)]
+    if not rs:
+        sys.exit("nothing to invoice for %s" % p)
+    st = settings(); bill = st.get("bill", {}).get(p, {}); rate = st.get("rates", {}).get(p)
+    if rate is None:
+        print("note: no rate set, so the statement shows hours only (hours rate -p %s 45)" % p)
+    if not bill.get("to_name"):
+        print("note: no billing details yet (hours setup -p %s)" % p)
+    blank = sorted({r["date"] for r in rs if not r["desc"]})
+    if blank:
+        print("note: %d day(s) have no description and will read \"Project work\": %s (fix with: hours edit)"
+              % (len(blank), ", ".join(blank)))
+    sys.path.insert(0, DIR)
+    import invoice
+    out = os.path.join(os.path.dirname(LOG), "invoices"); os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, "statement-%s-%s.pdf" % (p, datetime.now().strftime("%Y-%m-%d")))
+    invoice.to_pdf(invoice.render_html(p, rs, bill, rate), path)
+    print("wrote", path)
+    if opn and shutil.which("open"):
+        subprocess.run(["open", path])
+
+def cmd_add(proj, args):
+    """hours add [-p proj] START END [note]   (START/END as HH:MM or 'YYYY-MM-DD HH:MM')"""
+    if len(args) < 2:
+        sys.exit("usage: hours add START END [note]")
+    text = " ".join(args[2:])
+    record(parse(args[0]), parse(args[1]), project(proj), "manual", text, text)
+
+def cmd_status(proj, args):
+    r = running()
+    if not r:
+        print("nothing running")
+    for p in sorted(r):
+        cur = sorted(r[p][1], key=lambda e: e[0])[-1][1] if r[p][1] else ""
+        print("running %-7s since %s (%d min) %s" % (p, r[p][0].strftime("%H:%M"),
+              (datetime.now() - r[p][0]).total_seconds() // 60, ("| now: " + cur) if cur else ""))
+    for p in projects():
+        if cap_line(p):
+            print(cap_line(p))
+
+def merged_minutes(rs):
+    """Union of timed blocks across projects, so overlapping timers are not double-counted."""
+    by_day = {}
+    for r in rs:
+        if r["start"] and r["end"]:
+            h1, m1 = map(int, r["start"].split(":")); h2, m2 = map(int, r["end"].split(":"))
+            by_day.setdefault(r["date"], []).append((h1 * 60 + m1, h2 * 60 + m2))
+    total = {}
+    for d, iv in by_day.items():
+        iv.sort(); cur_s, cur_e, t = iv[0][0], iv[0][1], 0
+        for s, e in iv[1:]:
+            if s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                t += cur_e - cur_s; cur_s, cur_e = s, e
+        total[d] = t + cur_e - cur_s
+    return total
+
+def cmd_report(proj, args):
+    rs = [r for r in rows() if not proj or r["project"] == proj]
+    per = {}
+    for r in rs:
+        k = (r["project"], r["date"])
+        t = per.setdefault(k, [0, 0, 0])
+        t[0 if r["source"] != "estimate" else 1] += int(r["minutes"])
+        if not r["paid"]:
+            t[2] += int(r["minutes"])
+    print("%-8s %-12s %8s %9s %8s" % ("project", "date", "logged", "estimate", "unpaid"))
+    tot = {}
+    for (p, d) in sorted(per):
+        l, e, u = per[(p, d)]
+        t = tot.setdefault(p, [0, 0, 0]); t[0] += l; t[1] += e; t[2] += u
+        print("%-8s %-12s %7.1fh %8.1fh %7.1fh" % (p, d, l / 60, e / 60, u / 60))
+    print()
+    for p, (l, e, u) in sorted(tot.items()):
+        rate = settings().get("rates", {}).get(p)
+        print("%-8s TOTAL logged %.1fh + estimate %.1fh = %.1fh   paid %.1fh   unpaid %.1fh%s"
+              % (p, l / 60, e / 60, (l + e) / 60, (l + e - u) / 60, u / 60,
+                 ("  (%s owed)" % money(u / 60 * rate)) if rate is not None else ""))
+    for p in sorted(tot):
+        cap = settings().get("caps", {}).get(p)
+        if cap is None:
+            continue
+        wk = {}
+        for r in rs:
+            if r["project"] == p:
+                w = week_of(datetime.strptime(r["date"], "%Y-%m-%d").date())
+                wk[w] = wk.get(w, 0) + int(r["minutes"])
+        print("\n%s weekly hours (cap %g)" % (p, cap))
+        for w in sorted(wk)[-8:]:
+            print("  week of %-7s %5.1fh %s" % (w.strftime("%b %-d"), wk[w] / 60, "OVER" if wk[w] / 60 > cap else ""))
+    if not proj and len(tot) > 1:
+        timed = sum(int(r["minutes"]) for r in rs if r["start"] and r["end"])
+        wall = sum(merged_minutes(rs).values())
+        print("\nwall-clock (overlaps merged): %.1fh of %.1fh timed, %.1fh counted twice across projects"
+              % (wall / 60, timed / 60, (timed - wall) / 60))
+
+def pick(prompt, options):
+    """Arrow-key picker via fzf; numbered prompt if fzf is missing. Returns None on cancel."""
+    if shutil.which("fzf"):
+        r = subprocess.run(["fzf", "--prompt", prompt + " > ", "--height", "~10", "--reverse",
+                            "--no-info", "--bind", "esc:abort"],
+                           input="\n".join(options), text=True, stdout=subprocess.PIPE)
+        return r.stdout.strip() or None
+    for i, o in enumerate(options, 1):
+        print("%d) %s" % (i, o))
+    c = input(prompt + " > ").strip()
+    return options[int(c) - 1] if c.isdigit() and 0 < int(c) <= len(options) else None
+
+def ask(label):
+    try:
+        return input(label + ": ").strip()
+    except EOFError:
+        return ""
+
+def menu():
+    r = running()
+    idle = [p for p in projects() if p not in r]
+    opts = ["Start %s" % p for p in idle]
+    opts += ["Stop %s  (%d min)" % (p, (datetime.now() - r[p][0]).total_seconds() // 60) for p in sorted(r)]
+    if len(r) > 1:
+        opts.append("Stop all")
+    opts += ["New task on %s" % p for p in sorted(r)]
+    opts += ["Add a past block", "Edit or delete an entry", "Mark dates paid", "Hours owed", "Invoice (PDF)",
+             "Set rate", "Report", "Report: one project", "Status"]
+    if urls(conf()):
+        opts.append("Sync to Sheet")
+    c = pick("hours", opts)
+    if not c:
+        return
+    w = c.split()
+    if w[0] == "Start":
+        cmd_start(w[1], [ask("note (optional)")])
+    elif c == "Stop all":
+        for p in sorted(r):
+            finish(p)
+    elif c.startswith("New task"):
+        t = ask("task")
+        if t:
+            cmd_note(w[3], [t])
+    elif w[0] == "Stop":
+        finish(w[1], ask("note (optional)"))
+    elif c.startswith("Add"):
+        p = pick("project", projects())
+        if p:
+            cmd_add(p, [ask("start (HH:MM or YYYY-MM-DD HH:MM)"), ask("end"), ask("note (optional)")])
+    elif c == "Edit or delete an entry":
+        act = pick("action", ["Edit", "Delete"])
+        if act:
+            (cmd_edit if act == "Edit" else cmd_rm)(None, [])
+    elif c == "Invoice (PDF)":
+        p = pick("project", projects())
+        if p:
+            cmd_invoice(p, [])
+    elif c == "Set rate":
+        p = pick("project", projects())
+        if p:
+            cmd_rate(p, [ask("dollars per hour")])
+    elif c == "Report":
+        cmd_report(None, [])
+    elif c == "Mark dates paid":
+        cmd_paid(None, [])
+    elif c == "Hours owed":
+        cmd_owed(None, [])
+    elif c == "Sync to Sheet":
+        cmd_sync(None, [])
+    elif c.startswith("Report:"):
+        p = pick("project", projects())
+        if p:
+            cmd_report(p, [])
+    else:
+        cmd_status(None, [])
+
+CMDS = {"init": cmd_init, "project": cmd_project, "log": cmd_log, "edit": cmd_edit, "rm": cmd_rm, "rate": cmd_rate, "cap": cmd_cap, "setup": cmd_setup, "invoice": cmd_invoice,
+        "start": cmd_start, "stop": cmd_stop, "note": cmd_note, "paid": cmd_paid, "unpaid": cmd_unpaid, "owed": cmd_owed, "sheet": cmd_sheet, "sync": cmd_sync, "add": cmd_add, "status": cmd_status, "report": cmd_report}
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    proj = None
+    for flag in ("-p", "--project"):
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 >= len(argv):
+                sys.exit(flag + " needs a value")
+            proj = argv[i + 1]; del argv[i:i + 2]
+    if argv[:2] == ["stop", "all"]:
+        for p in sorted(running()):
+            finish(p)
+        sys.exit(0)
+    if not argv and sys.stdin.isatty():
+        if not projects():
+            sys.exit("welcome. run: hours init")
+        menu(); sys.exit(0)
+    if not argv or argv[0] not in CMDS:
+        sys.exit("usage: hours [init|project|start|stop|stop all|note|add|log|edit|rm|status|report|paid|unpaid|owed|invoice|rate|cap|setup|sync|sheet] [-p PROJECT] ...")
+    CMDS[argv[0]](proj, argv[1:])

@@ -1,0 +1,12 @@
+# personal data and secrets: never commit
+hours.csv
+hours.csv.bak
+.sheet.json
+.synced
+.deletes.json
+.running/
+settings.json
+sheet-script.gs
+invoices/
+__pycache__/
+.DS_Store

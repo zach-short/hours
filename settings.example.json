@@ -1,0 +1,7 @@
+{
+ "projects": {"acme": {"dirs": ["acme-site", "acme-notes"]}},
+ "rates": {"acme": 45.0},
+ "caps": {"acme": 20.0},
+ "bill": {"acme": {"title": "Acme website", "from_name": "Your Name", "from_lines": "you@example.com|City, ST",
+                   "to_name": "Acme Inc.", "to_lines": "billing@acme.example", "terms": "Due within 30 days."}}
+}
