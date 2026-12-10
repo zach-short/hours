@@ -12,3 +12,7 @@ __pycache__/
 .DS_Store
 .activity/
 hook.log
+/.personal-config.json
+/PART0-PROMPT.md
+/.claude/skills/close-out/
+/.claude/skills/handoff/

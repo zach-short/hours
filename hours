@@ -221,22 +221,37 @@ def cmd_auto(proj, args):
     except ValueError:
         data = {}
     p = project_for_dir(data.get("cwd") or os.getcwd())
-    if not p:
+    if not p or settings().get("projects", {}).get(p, {}).get("auto") is False:
         return
     ev = data.get("hook_event_name", "")
+    sid = data.get("session_id") or ""
     now = datetime.now()
+    idle = timedelta(minutes=settings().get("idle_minutes", 20))
     st = activity(p)
     if p in running() and st.get("auto") and st.get("last"):
         last = datetime.fromisoformat(st["last"])
-        if now - last > timedelta(minutes=settings().get("idle_minutes", 20)):
+        if now - last > idle:
             finish(p, at=min(now, last + timedelta(minutes=settings().get("grace_minutes", 5))))
             st = {}
+    busy = {k: v for k, v in st.get("busy", {}).items() if now - datetime.fromisoformat(v) <= idle}
+    if ev in ("Stop", "SessionEnd"):
+        busy.pop(sid, None)
+    elif ev == "UserPromptSubmit":
+        busy[sid] = now.isoformat()
+    elif sid in busy:
+        busy[sid] = now.isoformat()
     if p not in running():
-        if ev == "Stop":
-            return  # Claude finished; nothing is open, so there is nothing to extend
+        if ev in ("Stop", "SessionEnd"):
+            clear_activity(p)
+            return  # nothing is open, so there is nothing to extend
         if begin(p):
             st = {"auto": True}
+    st["busy"] = busy
     st["last"] = now.isoformat()
+    if ev in ("Stop", "SessionEnd") and not busy and p in running() and st.get("auto"):
+        finish(p, at=now)  # the last working agent stopped
+        clear_activity(p)
+        return
     save_activity(p, st)
     prompt = (data.get("prompt") or "").strip()
     if ev == "UserPromptSubmit" and prompt:
