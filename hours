@@ -133,7 +133,7 @@ def summarize(start, end, ents):
 def record(a, b, proj, source, note, desc=""):
     if b <= a:
         sys.exit("end must be after start")
-    if a.date() != b.date():  # keep one row per day so reports and merging stay simple
+    if a.date() != b.date():
         sys.exit("block crosses midnight; add it as two blocks")
     append({"date": a.strftime("%Y-%m-%d"), "start": a.strftime("%H:%M"),
             "end": b.strftime("%H:%M"), "minutes": int((b - a).total_seconds() // 60),
@@ -152,7 +152,7 @@ def finish(p, note="", at=None):
         ents.append((now, note, ""))
     n = summarize(a, now, ents)
     desc = "; ".join(dict.fromkeys((pl or t) for _, t, pl in sorted(ents, key=lambda x: x[0])))
-    if a.date() != now.date():  # timer left running overnight: log to midnight, tell the user
+    if a.date() != now.date():
         end = datetime.combine(a.date(), datetime.max.time()).replace(second=0, microsecond=0)
         record(a, end, p, "tracked", summarize(a, end, ents) + " (left running past midnight, check)", desc)
         print("WARNING: %s timer started %s; logged to 23:59 only. Fix with: hours add" % (p, a.strftime(FMT)))
@@ -243,13 +243,13 @@ def cmd_auto(proj, args):
     if p not in running():
         if ev in ("Stop", "SessionEnd"):
             clear_activity(p)
-            return  # nothing is open, so there is nothing to extend
+            return
         if begin(p):
             st = {"auto": True}
     st["busy"] = busy
     st["last"] = now.isoformat()
     if ev in ("Stop", "SessionEnd") and not busy and p in running() and st.get("auto"):
-        finish(p, at=now)  # the last working agent stopped
+        finish(p, at=now)
         clear_activity(p)
         return
     save_activity(p, st)
@@ -293,7 +293,7 @@ def cmd_auto_note(proj, args):
         j = json.loads(out[out.index("{"): out.rindex("}") + 1])
         tech, plain = str(j.get("tech", "")), str(j.get("plain", ""))
     except Exception:
-        tech, plain = label_words(prompt), ""  # offline or no answer: a rough label beats none
+        tech, plain = label_words(prompt), ""
     clean = lambda t, n: re.sub(r"\s+", " ", t.replace("||", " ")).strip()[:n]
     tech, plain = clean(tech, 80).lower(), clean(plain, 120)
     if not tech or tech == prev:
@@ -431,7 +431,7 @@ def cmd_sheet(proj, args):
         if not proj:
             sys.exit("usage: hours sheet -p <project> off")
         c.get("urls", {}).pop(proj, None)
-        if c.get("url"):  # legacy catch-all would still apply; pin the project off explicitly
+        if c.get("url"):
             c.setdefault("off", []).append(proj)
         save_conf(c); return print("sync off for", proj)
     if args:
@@ -506,7 +506,7 @@ def sync(quiet=False, everything=False, only=None):
         except Exception as e:
             print("%s sheet sync failed (%s); rows are safe in hours.csv, run: hours sync" % (p, e), file=sys.stderr)
             continue
-        if pend and "deleted" in res:  # an old script ignores deletes; keep them queued until it is updated
+        if pend and "deleted" in res:
             open(DELS, "w").write(json.dumps([q for q in dels() if q["project"] != p]))
         elif pend:
             print("%s sheet runs the old script: removals wait until you redeploy sheet-script.gs" % p, file=sys.stderr)
@@ -687,8 +687,8 @@ def pick_many(prompt, options, header):
 def mark(proj, args, paid_on):
     """Set or clear 'paid'. args: DATE... | through DATE | all. With no args in a terminal: pick days from a list."""
     rs = rows()
-    state = lambda r: bool(r["paid"]) != paid_on  # row is a candidate when its paid state differs from the target
-    pairs = None  # set of (project, date) chosen interactively
+    state = lambda r: bool(r["paid"]) != paid_on
+    pairs = None
     if not args:
         if not sys.stdin.isatty():
             sys.exit("usage: hours %s DATE... | through DATE | all   [-p project]" % ("paid" if paid_on else "unpaid"))
