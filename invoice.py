@@ -54,20 +54,18 @@ def day(d):
 
 def group(rows):
     """One line per date: rounded hours, the distinct descriptions in order, and whether any hours are estimates."""
-    out = {}
-    for r in rows:
-        g = out.setdefault(r["date"], {"minutes": 0, "descs": [], "est": False})
-        g["minutes"] += int(r["minutes"])
-        d = (r.get("desc") or "").strip() or FALLBACK_DESC
-        if d not in g["descs"]:
-            g["descs"].append(d)
-        g["est"] = g["est"] or r["source"] == "estimate"
-    lines = []
-    for d in sorted(out):
-        g = out[d]
-        g["date"], g["hours"] = d, round(g["minutes"] / 60, 2)
-        lines.append(g)
-    return lines
+    by_date = {}
+    for row in rows:
+        line = by_date.setdefault(row["date"], {"minutes": 0, "descs": [], "est": False})
+        line["minutes"] += int(row["minutes"])
+        desc = (row.get("desc") or "").strip() or FALLBACK_DESC
+        if desc not in line["descs"]:
+            line["descs"].append(desc)
+        line["est"] = line["est"] or row["source"] == "estimate"
+    return [
+        {**line, "date": date, "hours": round(line["minutes"] / 60, 2)}
+        for date, line in sorted(by_date.items())
+    ]
 
 
 def render_html(project, rows, bill, rate, issued=None, number=None):

@@ -118,16 +118,18 @@ def effective_end(p):
 
 def summarize(start, end, ents):
     """'task (HH:MM-HH:MM, Nm); ...' from stamped entries. Minutes sum to the block, so nothing is double counted."""
-    ents = sorted(ents, key=lambda e: e[0])
-    if not ents:
+    entries = sorted(ents, key=lambda entry: entry[0])
+    if not entries:
         return ""
-    if len(ents) == 1:
-        return ents[0][1]
+    if len(entries) == 1:
+        return entries[0][1]
     parts = []
-    for i, (t, txt, _) in enumerate(ents):
-        t_end = ents[i + 1][0] if i + 1 < len(ents) else end
-        parts.append("%s (%s-%s, %dm)" % (txt, t.strftime("%H:%M"), t_end.strftime("%H:%M"),
-                                          max(0, int((t_end - t).total_seconds() // 60))))
+    for index, (entry_start, task, _) in enumerate(entries):
+        entry_end = entries[index + 1][0] if index + 1 < len(entries) else end
+        start_text = entry_start.strftime("%H:%M")
+        end_text = entry_end.strftime("%H:%M")
+        minutes = max(0, int((entry_end - entry_start).total_seconds() // 60))
+        parts.append("%s (%s-%s, %dm)" % (task, start_text, end_text, minutes))
     return "; ".join(parts)
 
 def record(a, b, proj, source, note, desc=""):
@@ -554,14 +556,14 @@ def cap_line(p, d=None):
     cap = settings().get("caps", {}).get(p)
     if cap is None:
         return ""
-    d = d or datetime.now().date()
-    h = week_minutes(p, d) / 60
-    when = "week of %s" % week_of(d).strftime("%b %-d")
-    if h > cap:
-        return "OVER CAP: %s %s: %.1fh of %gh (%.1fh over)" % (p, when, h, cap, h - cap)
-    if h >= 0.8 * cap:
-        return "NEAR CAP: %s %s: %.1fh of %gh (%.1fh left)" % (p, when, h, cap, cap - h)
-    return "%s %s: %.1fh of %gh" % (p, when, h, cap)
+    target_date = d or datetime.now().date()
+    hours = week_minutes(p, target_date) / 60
+    summary = "%s week of %s: %.1fh of %gh" % (p, week_of(target_date).strftime("%b %-d"), hours, cap)
+    if hours > cap:
+        return "OVER CAP: %s (%.1fh over)" % (summary, hours - cap)
+    if hours >= 0.8 * cap:
+        return "NEAR CAP: %s (%.1fh left)" % (summary, cap - hours)
+    return summary
 
 def cmd_cap(proj, args):
     """hours cap            : show weekly caps.   hours cap -p NAME 29 : set a weekly hour limit (Mon-Sun week)."""
@@ -899,20 +901,29 @@ def cmd_status(proj, args):
 
 def merged_minutes(rs):
     """Union of timed blocks across projects, so overlapping timers are not double-counted."""
+
+    def to_minutes(clock_time):
+        hour, minute = map(int, clock_time.split(":"))
+        return hour * 60 + minute
+
     by_day = {}
-    for r in rs:
-        if r["start"] and r["end"]:
-            h1, m1 = map(int, r["start"].split(":")); h2, m2 = map(int, r["end"].split(":"))
-            by_day.setdefault(r["date"], []).append((h1 * 60 + m1, h2 * 60 + m2))
+    for row in rs:
+        if row["start"] and row["end"]:
+            block = (to_minutes(row["start"]), to_minutes(row["end"]))
+            by_day.setdefault(row["date"], []).append(block)
+
     total = {}
-    for d, iv in by_day.items():
-        iv.sort(); cur_s, cur_e, t = iv[0][0], iv[0][1], 0
-        for s, e in iv[1:]:
-            if s <= cur_e:
-                cur_e = max(cur_e, e)
+    for day, blocks in by_day.items():
+        blocks.sort()
+        merged_start, merged_end = blocks[0]
+        day_minutes = 0
+        for start, end in blocks[1:]:
+            if start <= merged_end:
+                merged_end = max(merged_end, end)
             else:
-                t += cur_e - cur_s; cur_s, cur_e = s, e
-        total[d] = t + cur_e - cur_s
+                day_minutes += merged_end - merged_start
+                merged_start, merged_end = start, end
+        total[day] = day_minutes + (merged_end - merged_start)
     return total
 
 def cmd_report(proj, args):
